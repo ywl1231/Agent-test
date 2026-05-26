@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import sqlite3
 from collections import Counter
+from datetime import datetime
 
 from agentops_assessment.backend import database
+from agentops_assessment.backend.safety import safe_error_message
 
 
 def build_dashboard(conn: sqlite3.Connection) -> dict:
@@ -20,8 +22,38 @@ def build_dashboard(conn: sqlite3.Connection) -> dict:
     ]
     events = conn.execute("SELECT tool_name FROM run_events WHERE tool_name IS NOT NULL").fetchall()
     tool_counts = Counter(row["tool_name"] for row in events)
+    finished_rows = conn.execute(
+        """
+        SELECT started_at, finished_at
+        FROM runs
+        WHERE started_at IS NOT NULL AND finished_at IS NOT NULL
+        """
+    ).fetchall()
+    durations: list[float] = []
+    for row in finished_rows:
+        try:
+            started = datetime.fromisoformat(row["started_at"])
+            finished = datetime.fromisoformat(row["finished_at"])
+        except ValueError:
+            continue
+        durations.append(max(0.0, (finished - started).total_seconds()))
 
-    # TODO(candidate/P2): 补充平均耗时、最近失败、按工具拆分的成本和队列健康度。
+    recent_failure_rows = conn.execute(
+        """
+        SELECT id, task_id, error, finished_at, created_at
+        FROM runs
+        WHERE status = 'failed'
+        ORDER BY COALESCE(finished_at, created_at) DESC
+        LIMIT 5
+        """
+    ).fetchall()
+    queued_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM runs WHERE status = 'queued'"
+    ).fetchone()["c"]
+    running_count = conn.execute(
+        "SELECT COUNT(*) AS c FROM runs WHERE status = 'running'"
+    ).fetchone()["c"]
+
     return {
         "task_count": task_count,
         "run_count": run_count,
@@ -29,6 +61,20 @@ def build_dashboard(conn: sqlite3.Connection) -> dict:
         "failed_count": failed_count,
         "failure_rate": failed_count / run_count if run_count else 0,
         "token_cost": token_cost,
+        "average_run_seconds": sum(durations) / len(durations) if durations else 0,
         "tool_call_counts": dict(tool_counts),
+        "recent_failures": [
+            {
+                "run_id": row["id"],
+                "task_id": row["task_id"],
+                "error": safe_error_message(row["error"] or "运行失败。"),
+                "finished_at": row["finished_at"],
+            }
+            for row in recent_failure_rows
+        ],
+        "queue_health": {
+            "queued_count": queued_count,
+            "running_count": running_count,
+        },
         "generated_at": database.now_iso(),
     }
